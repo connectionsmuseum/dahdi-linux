@@ -581,6 +581,12 @@ struct dahdi_chan {
 	int	pulsecount;
 	int	pulsetimer;
 
+	/* Revertive Pulse selections stuff */
+	int selections[7];
+	enum selection{OB, OG, IB, IG, FB, FT, FU} selptr;
+	int conversiondone;
+	int rpdebtimer;
+
 	/* RBS timers */
 	int 	itimerset;		/*!< what the itimer was set to last */
 	int 	itimer;
@@ -669,6 +675,17 @@ struct dahdi_hdlc {
 
 #define DAHDI_MAX_PRETRAINING   1000	/*!< 1000ms max pretraining time */
 
+/* Revertive Pulse definitions */
+#define DAHDI_DEFAULT_RPMAKETIME 22			/* Tip has battery. */
+#define DAHDI_DEFAULT_RPBREAKTIME 22		/* Tip is grounded. */
+#define DAHDI_DEFAULT_RPAFTERTIME 250		/* This might not be needed. */
+#define DAHDI_DEFAULT_BONKTIME 200			/* Tell-Tale, Overflow, Incoming Advance */
+
+#define DAHDI_RPMINTIME (20 * 8)	/* A selector should ground T for at least 20 ms */
+#define DAHDI_RPMAXTIME (100 * 8)	/* A selector shouldn't ground T for more than 100 ms */
+
+#define DAHDI_RPTIMEOUT ((DAHDI_RPMAXTIME / 8) + 50)
+
 #ifdef	FXSFLASH
 #define DAHDI_FXSFLASHMINTIME	450	/*!< min 450ms */
 #define DAHDI_FXSFLASHMAXTIME	550	/*!< max 550ms */
@@ -688,7 +705,9 @@ enum dahdi_txsig {
 	DAHDI_TXSIG_ONHOOK,  /*!< On hook */
 	DAHDI_TXSIG_OFFHOOK, /*!< Off hook */
 	DAHDI_TXSIG_START,   /*!< Start / Ring */
-	DAHDI_TXSIG_KEWL,     /*!< Drop battery if possible */
+	DAHDI_TXSIG_KEWL,    /*!< Drop battery if possible */
+	DAHDI_TXSIG_PULSE,
+	DAHDI_TXSIG_REVERSAL,
 	/*! Leave this as the last entry */
 	DAHDI_TXSIG_TOTAL,
 };
@@ -698,7 +717,8 @@ enum dahdi_rxsig {
 	DAHDI_RXSIG_OFFHOOK,
 	DAHDI_RXSIG_START,
 	DAHDI_RXSIG_RING,
-	DAHDI_RXSIG_INITIAL
+	DAHDI_RXSIG_INITIAL,
+	DAHDI_RXSIG_PULSE		/* revertive pulse happening now */
 };
 	
 enum {
@@ -1222,6 +1242,9 @@ void dahdi_rbsbits(struct dahdi_chan *chan, int bits);
 
 /*! \brief Tell DAHDI abou changes in received signalling */
 void dahdi_hooksig(struct dahdi_chan *chan, enum dahdi_rxsig rxsig);
+
+/*! \brief Turn DAHDI into a panel sender */
+void sender(struct dahdi_chan *chani, enum dahdi_rxsig rxsig);
 
 /*! \brief Queue an event on a channel */
 void dahdi_qevent_nolock(struct dahdi_chan *chan, int event);
