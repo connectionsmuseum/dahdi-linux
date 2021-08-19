@@ -2788,8 +2788,9 @@ static void dahdi_rbs_sethook(struct dahdi_chan *chan, int txsig, int txstate,
 			.bits[DAHDI_TXSIG_START] 		= DAHDI_BITS_ABCD,
 		}, {
 			.sig_type = DAHDI_SIG_RPT,		// RPT used on RPO card. Physical sender, Asterisk selector.
-			.bits[DAHDI_TXSIG_ONHOOK]		= 0,
+			.bits[DAHDI_TXSIG_ONHOOK]		= DAHDI_BITS_AC,
 			.bits[DAHDI_TXSIG_OFFHOOK]		= DAHDI_BITS_AC,
+			.bits[DAHDI_TXSIG_PULSE]		= 0,
 			.bits[DAHDI_TXSIG_REVERSAL]		= DAHDI_BITS_BD,
 		}
 	};
