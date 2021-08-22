@@ -165,6 +165,9 @@ enum dahdi_txstate {
 	DAHDI_TXSTATE_PULSEBREAK,
 	DAHDI_TXSTATE_PULSEMAKE,
 	DAHDI_TXSTATE_PULSEAFTER,
+	DAHDI_TXSTATE_RPBREAK,
+	DAHDI_TXSTATE_RPMAKE,
+	DAHDI_TXSTATE_RPAFTER,
 	DAHDI_TXSTATE_RUNDOWN,
 	DAHDI_TXSTATE_AFTERBONK,
 };
@@ -1632,7 +1635,6 @@ static void close_channel(struct dahdi_chan *chan)
 
     memset(chan->selections, 0, sizeof(chan->selections));
 	chan->selptr = 0;
-	chan->pulsecount = 0;
 	chan->conversiondone = 0;
 
 	if (is_gain_allocated(chan))
@@ -2789,9 +2791,8 @@ static void dahdi_rbs_sethook(struct dahdi_chan *chan, int txsig, int txstate,
 		}, {
 			.sig_type = DAHDI_SIG_RPT,		// RPT used on RPO card. Physical sender, Asterisk selector.
 			.bits[DAHDI_TXSIG_ONHOOK]		= DAHDI_BITS_AC,
-			.bits[DAHDI_TXSIG_OFFHOOK]		= DAHDI_BITS_AC,
+			.bits[DAHDI_TXSIG_OFFHOOK]		= DAHDI_BITS_BD,
 			.bits[DAHDI_TXSIG_PULSE]		= 0,
-			.bits[DAHDI_TXSIG_REVERSAL]		= DAHDI_BITS_BD,
 		}
 	};
 	int x;
@@ -2804,8 +2805,8 @@ static void dahdi_rbs_sethook(struct dahdi_chan *chan, int txsig, int txstate,
 		module_printk(KERN_NOTICE, "dahdi_rbs: Tried to set RBS hook state on non-RBS channel %s\n", chan->name);
 		return;
 	}
-	if ((txsig > 3) || (txsig < 0)) {
-		module_printk(KERN_NOTICE, "dahdi_rbs: Tried to set RBS hook state %d (> 3) on  channel %s\n", txsig, chan->name);
+	if ((txsig > 5) || (txsig < 0)) {
+		module_printk(KERN_NOTICE, "dahdi_rbs: Tried to set RBS hook state %d (> 5) on  channel %s\n", txsig, chan->name);
 		return;
 	}
 	if (!chan->span->ops->rbsbits && !chan->span->ops->hooksig) {
@@ -2843,7 +2844,7 @@ static void dahdi_rbs_sethook(struct dahdi_chan *chan, int txsig, int txstate,
 	} else {
 		for (x = 0; x < NUM_SIGS; x++) {
 			if (outs[x].sig_type == chan->sig) {
-#ifdef CONFIG_DAHDI_DEBUG
+#ifdef DAHDI_DEBUG
 				module_printk(KERN_NOTICE, "Setting bits to %d for channel %s state %d in %d signalling\n", outs[x].bits[txsig], chan->name, txsig, chan->sig);
 #endif
 				chan->txhooksig = txsig;
@@ -3006,9 +3007,9 @@ static int initialize_channel(struct dahdi_chan *chan)
 	chan->rxflashtime = DAHDI_DEFAULT_RXFLASHTIME;
 	if (chan->sig == DAHDI_SIG_RPT) {
 		module_printk(KERN_NOTICE, "Using RP debounce timers on chan %d", chan->channo);
-		chan->pulsemaketime = DAHDI_DEFAULT_RPMAKETIME;
-		chan->pulsebreaktime = DAHDI_DEFAULT_RPBREAKTIME;
-		chan->pulseaftertime = DAHDI_DEFAULT_RPAFTERTIME;
+		chan->pulsemaketime = 30;
+		chan->pulsebreaktime = 30;
+		chan->pulseaftertime = 30;
 	} else {
 		chan->debouncetime = DAHDI_DEFAULT_DEBOUNCETIME;
 		chan->pulsemaketime = DAHDI_DEFAULT_PULSEMAKETIME;
@@ -8497,6 +8498,45 @@ static inline void __rbs_otimer_expire(struct dahdi_chan *chan)
 		wake_up_interruptible(&chan->waitq);
 		break;
 
+
+	/* XXX SA: I really hate to do this, but no matter how I twist my brain,
+		it doesn't make sense to talk about revertive pulse in terms of on and
+		off hook. There is just no analogy for that, since the on hook state of
+		a panel selector is identical to the off hook state. We must instead 
+		call it off hook and *PULSE*. */
+    case DAHDI_TXSTATE_RPBREAK:
+		module_printk(KERN_NOTICE, "STATE RP-BREAK (%x)\n", chan->txsig);
+        dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_RPMAKE,
+            chan->pulsemaketime);
+        wake_up_interruptible(&chan->waitq);
+        break;
+
+    case DAHDI_TXSTATE_RPMAKE:
+		if ((chan->pulsecount >= 12) || (chan->selptr > 4)) {
+			dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_RPAFTER, 0);
+			module_printk(KERN_NOTICE, "---------SENT REVERSAL, pulses %d\n", chan->pulsecount);
+			chan->selptr = 0;	
+			wake_up_interruptible(&chan->waitq);
+			break;
+		}
+
+		module_printk(KERN_NOTICE, "STATE RP-MAKE (%x)\n", chan->txsig);
+		dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE,
+			DAHDI_TXSTATE_RPBREAK, chan->pulsebreaktime);
+		chan->pulsecount++;
+        chan->otimer = chan->pulseaftertime * DAHDI_CHUNKSIZE;
+        wake_up_interruptible(&chan->waitq);
+        break;
+
+    case DAHDI_TXSTATE_RPAFTER:
+        chan->txstate = DAHDI_TXSTATE_OFFHOOK;
+		module_printk(KERN_NOTICE, "STATE RP-AFTER, txsig: %x\n", chan->txsig);
+        wake_up_interruptible(&chan->waitq);
+        break;
+
+
+
+
 	case DAHDI_TXSTATE_RUNDOWN:
 		dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_ONHOOK, 0);
 		wake_up_interruptible(&chan->waitq);
@@ -8687,8 +8727,8 @@ static void __dahdi_hooksig_pvt(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 		}
 
 	   case DAHDI_SIG_RPO:
-			if ((chan->txstate == DAHDI_TXSTATE_OFFHOOK) && (chan->dialing == 1)
-					|| (chan->txstate == DAHDI_TXSTATE_RUNDOWN)) {
+			if ((chan->txstate == DAHDI_TXSTATE_OFFHOOK) && ((chan->dialing == 1)
+					|| (chan->txstate == DAHDI_TXSTATE_RUNDOWN))) {
 				/* Ask our sender to handle whatever pulse condition came in on the wire */
 				sender(chan, rxsig);
 
@@ -8700,9 +8740,15 @@ static void __dahdi_hooksig_pvt(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 			}
 			break;
 	   case DAHDI_SIG_RPT:
+			/*
 			if (chan->txstate == DAHDI_TXSTATE_ONHOOK) {
 				__qevent(chan,DAHDI_EVENT_RINGOFFHOOK);
 			}
+			
+			if (((chan->rpdebtimer <= 0 ) || (chan->rpdebtimer >= 8700)) &&
+					(chan->pulsecount <= 12))
+			*/
+					commutator(chan, rxsig);
 
 
 			break;
@@ -8745,7 +8791,7 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 	}
 
 	if (chan->txstate == DAHDI_TXSTATE_RUNDOWN) {
-		chan->selections[chan->selptr] = 99;
+		chan->selections[chan->selptr] = 101;
 	}
 
 
@@ -8800,6 +8846,40 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 	}
 
 }
+
+void commutator(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
+{
+	int *pulsecount = &chan->pulsecount;
+	int *selections = chan->selections;
+	
+	switch(rxsig) {
+		case DAHDI_RXSIG_OFFHOOK:
+			module_printk(KERN_NOTICE, "GOT OFFHOOK, selptr: %i, pulses: %d\n", chan->selptr, *pulsecount);
+			dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE, DAHDI_TXSTATE_RPBREAK, chan->pulsebreaktime);
+			chan->rpdebtimer = 10000;
+			break;
+		case DAHDI_RXSIG_ONHOOK:
+			if ((*pulsecount >= 12) || (chan->selptr > 4)) {
+				module_printk(KERN_NOTICE, "GOT ONHOOK. Breaking out of comm. Nothing to do.");
+				break;
+			} else {
+				selections[chan->selptr] = *pulsecount;
+				module_printk(KERN_NOTICE, "GOT ONHOOK, selptr: %i, pulses %d\n", chan->selptr, *pulsecount);
+				chan->selptr++;
+				__qevent(chan, DAHDI_EVENT_PULSEDIGIT | ('0' + *pulsecount));
+				*pulsecount = 0;
+				chan->rpdebtimer = 10000;
+
+				dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_ONHOOK, 0);
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+
+
 
 /**
  * dahdi_hooksig() - send a signal on a channel to userspace
@@ -10092,6 +10172,12 @@ int _dahdi_transmit(struct dahdi_span *span)
 				if (chan->otimer <= 0)
 					__rbs_otimer_expire(chan);
 			}
+			/* RP transient debounce timer */
+			if (chan->rpdebtimer) {
+				chan->rpdebtimer -= DAHDI_CHUNKSIZE;
+				if (chan->rpdebtimer <= 0)
+					chan->rpdebtimer = 0;
+			}
 		}
 		spin_unlock(&chan->lock);
 	}
@@ -10103,6 +10189,7 @@ int _dahdi_transmit(struct dahdi_span *span)
 			span->maintstat = 0;
 		}
 	}
+
 	return 0;
 }
 EXPORT_SYMBOL(_dahdi_transmit);
