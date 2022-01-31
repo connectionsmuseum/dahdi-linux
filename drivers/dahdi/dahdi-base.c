@@ -1635,7 +1635,7 @@ static void close_channel(struct dahdi_chan *chan)
 
     memset(chan->selections, 0, sizeof(chan->selections));
 	chan->selidx = 0;
-	chan->conversiondone = 0;
+	chan->seqswitch = 0;
 
 	if (is_gain_allocated(chan))
 		rxgain = chan->rxgain;
@@ -2902,8 +2902,8 @@ static int dahdi_hangup(struct dahdi_chan *chan)
 			dahdi_rbs_sethook(chan, DAHDI_TXSIG_KEWL, DAHDI_TXSTATE_KEWL, DAHDI_KEWLTIME);
 		/* RPO channels must drive the selector to tell-tale before they can be released */
 		} else if (chan->sig == DAHDI_SIG_RPO) {
-				/* conversiondone used as a flag to say we've already begun selections */
-				if (chan->conversiondone == 1) {
+				/* seqswitch used as a flag to say we've already begun selections */
+				if (chan->seqswitch == 1) {
 					/* run down the sender */
 					module_printk(KERN_NOTICE, "Hung up while making selections.\n");
 					dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_RUNDOWN, 5000);
@@ -2954,7 +2954,7 @@ static int dahdi_hangup(struct dahdi_chan *chan)
 	chan->pdialcount = 0;
 	chan->cadencepos = 0;
 	chan->selidx = 0;
-	chan->conversiondone = 0;
+	chan->seqswitch = 0;
 	chan->pulsecount = 0;
 	chan->txdialbuf[0] = 0;
 
@@ -3010,9 +3010,9 @@ static int initialize_channel(struct dahdi_chan *chan)
 	chan->rxflashtime = DAHDI_DEFAULT_RXFLASHTIME;
 	if (chan->sig == DAHDI_SIG_RPT) {
 		module_printk(KERN_NOTICE, "Using RP debounce timers on chan %d", chan->channo);
-		chan->pulsemaketime = 30;
-		chan->pulsebreaktime = 30;
-		chan->pulseaftertime = 30;
+		chan->pulsemaketime = 40;
+		chan->pulsebreaktime = 40;
+		chan->pulseaftertime = 40;
 	} else {
 		chan->debouncetime = DAHDI_DEFAULT_DEBOUNCETIME;
 		chan->pulsemaketime = DAHDI_DEFAULT_PULSEMAKETIME;
@@ -8454,7 +8454,14 @@ static inline void __rbs_otimer_expire(struct dahdi_chan *chan)
 		break;
 
 	case DAHDI_TXSTATE_AFTERSTART:
-		dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_OFFHOOK, 0);
+		if (chan->sig == DAHDI_SIG_RPT) {
+			/* We got here from commutator() after an 80ms delay. This was to allow relays to settle.
+			   Now, send our first pulse, and return to RPBREAK when pulse is complete */
+			dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE, DAHDI_TXSTATE_RPBREAK, chan->pulsebreaktime);
+			module_printk(KERN_NOTICE, "STATE AFTERSTART (%x)\n", chan->txsig);
+		} else {
+			dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_OFFHOOK, 0);
+		}
 		if (chan->file && (chan->file->f_flags & O_NONBLOCK))
 			__qevent(chan, DAHDI_EVENT_HOOKCOMPLETE);
 		wake_up_interruptible(&chan->waitq);
@@ -8501,12 +8508,12 @@ static inline void __rbs_otimer_expire(struct dahdi_chan *chan)
 		wake_up_interruptible(&chan->waitq);
 		break;
 
-		/*
-		   XXX SA: RP requires different txstates than the rest of the signaling
-			types.
-		*/
     case DAHDI_TXSTATE_RPBREAK:
-		module_printk(KERN_NOTICE, "STATE RP-BREAK (%x)\n", chan->txsig);
+		/* Got here from AFTERSTART or RPMAKE. 
+		   Current state: Pulse
+		   New state: Normal 
+		*/
+//		module_printk(KERN_NOTICE, "STATE RP-BREAK (%x)\n", chan->txsig);
         dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_RPMAKE,
             chan->pulsemaketime);
 		chan->pulsecount++;
@@ -8514,29 +8521,64 @@ static inline void __rbs_otimer_expire(struct dahdi_chan *chan)
         break;
 
     case DAHDI_TXSTATE_RPMAKE:
+		/* Got here from RPBREAK.
+		   Also handles telltale!
+		   Current state: Normal
+		   New state: Pulse
+		*/
 		if (chan->pulsecount >= 12) {
 			dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_AFTERBONK, 500);
 			module_printk(KERN_NOTICE, "---------SENT REVERSAL, pulses %d\n", chan->pulsecount);
+//			__qevent(chan, DAHDI_EVENT_DIALCOMPLETE);	// XXX SA: do I need this?
 			chan->selidx = 0;
 			chan->pulsecount = 0;
 			wake_up_interruptible(&chan->waitq);
 			break;
 		}
 
-		module_printk(KERN_NOTICE, "STATE RP-MAKE (%x)\n", chan->txsig);
+//		module_printk(KERN_NOTICE, "STATE RP-MAKE (%x)\n", chan->txsig);
 		dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE,
 			DAHDI_TXSTATE_RPBREAK, chan->pulsebreaktime);
         chan->otimer = chan->pulseaftertime * DAHDI_CHUNKSIZE;
+
         wake_up_interruptible(&chan->waitq);
         break;
 
-	case DAHDI_TXSTATE_RPAFTER:		// XXX SA: Might be able to remove this
-		module_printk(KERN_NOTICE, "STATE RP-AFTER (%x), instance %d\n", chan->txsig, chan->conversiondone);
-		if (chan->conversiondone == 0) {
-			dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_RPAFTER, 150);
-			chan->conversiondone = 1;
-		} else {
-        	chan->txstate = DAHDI_TXSTATE_ONHOOK;
+	case DAHDI_TXSTATE_RPAFTER:
+		/* By the time we get here, commutator() has already sent a PULSE to discharge the cable and the STP
+		 relay in the sub sender. This has no other effect. (CD-25013-01 11.813) */
+		module_printk(KERN_NOTICE, "STATE RP-AFTER (%x), instance %d\n", chan->txsig, chan->seqswitch);
+
+
+		switch(chan->seqswitch) {
+			case 0:
+				/* CD 11.814 incoming advance reverse battery */
+				dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_RPAFTER, 150);
+				chan->seqswitch = 1;
+				break;
+			case 1:
+				/* CD 11.815 (RV3) breaks T+R, terminates reversal */
+				dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE, DAHDI_TXSTATE_RPAFTER, 50);
+//				__qevent(chan, DAHDI_EVENT_DIALCOMPLETE);	// XXX SA: do i need this?
+				chan->seqswitch = 2;
+				break;
+			case 2:
+				/* CD 12.2 (RV3), (RV4) released restore normal polarity 
+				   Normal polarity remains until called sub answers, which is 
+				   controlled by Asterisk. Our state machine is finished. */
+				dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_RPAFTER, 100);
+				chan->seqswitch = 3;
+				chan->rpdebtimer = 250 * DAHDI_CHUNKSIZE; // 2 seconds?
+
+				/* If we got here before finishing selections, hangup. Nothing more to do */
+				if (chan->selidx < IA) {
+					module_printk(KERN_NOTICE, "Got to RPAFTER with selidx < IA\n");
+					dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_AFTERBONK, 100);
+				}
+
+				break;
+			default:
+				break;
 		}
         wake_up_interruptible(&chan->waitq);
         break;
@@ -8700,11 +8742,6 @@ static void __dahdi_hooksig_pvt(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 						chan->itimer = chan->itimerset;
 						if (chan->pulsecount == 1)
 							__qevent(chan,DAHDI_EVENT_PULSE_START);
-							module_printk(KERN_NOTICE, "dahdi_hooksig_pvt, __qevent\n");
-							module_printk(KERN_NOTICE, "  pulsecount = %d\n", chan->pulsecount);
-							module_printk(KERN_NOTICE, "  pulsetimer = %d\n", chan->pulsetimer);
-							module_printk(KERN_NOTICE, "  itimer = %d\n", chan->itimer);
-
 					}
 			    } else
 					__qevent(chan,DAHDI_EVENT_WINKFLASH);
@@ -8748,12 +8785,21 @@ static void __dahdi_hooksig_pvt(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 	   case DAHDI_SIG_RPT:
 
 			/* if we're talking and calling sub hung up */
-			if ((chan->txstate == DAHDI_TXSTATE_OFFHOOK) && (chan->selidx >= IA)) {
+			// XXX TODO: figure out why and how asterisk is fucking with
+			// hookstate after call connects.
+#if 0
+			if ((chan->seqswitch >= 2) && (chan->rpdebtimer <= 0) &&
+					(rxsig == DAHDI_RXSIG_ONHOOK)) {
 				module_printk(KERN_NOTICE, "sub hung up. going on hook\n");
 				dahdi_hangup(chan);
 				break;
-			} else if (chan->selidx <= IA) {
+			} else if  ((chan->selidx <= IA) && (chan->seqswitch == 0)) {
+#endif
+			if ((chan->selidx <= IA) && (chan->seqswitch == 0)) {
 				commutator(chan, rxsig);
+			} else if (chan->seqswitch >= 4) {
+				module_printk(KERN_NOTICE, "Got hook notification in seqsw 4. Going ONHOOK\n\n\n");
+				dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_AFTERBONK, 30);
 			}
 			break;
 	   default:
@@ -8774,7 +8820,7 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 	int i;
 
 	/* If first time we're called on this call, handle dialstring conversion. */
-	if (chan->conversiondone == 0) {
+	if (chan->seqswitch == 0) {
 		/* If the first char from Asterisk is 'Z', we need office selections.
 		   If not, then we skip office selections. */
 		if (chan->txdialbuf[0] == 'Z') {
@@ -8785,15 +8831,16 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 			chan->selidx = IB;
 		}
 
-		module_printk(KERN_NOTICE, "txdialbuf str %s\n", chan->txdialbuf);
+		// module_printk(KERN_NOTICE, "txdialbuf str %s\n", chan->txdialbuf);
 
 		/* Convert string selections to int selections. */
 		for (i = 0; i < 7; i++) {
 			chan->selections[i] = chan->txdialbuf[i] - '0';
 		}
-		chan->conversiondone = 1;
+		chan->seqswitch = 1;
 	}
 
+	/* If the caller hung up, drive the distant selector to telltale */
 	if (chan->txstate == DAHDI_TXSTATE_RUNDOWN) {
 		chan->selections[chan->selidx] = 101;
 	}
@@ -8803,15 +8850,15 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 		case DAHDI_RXSIG_PULSE:
 			/* For the first 10-20ms ignore any transient pulses. They're not real. */
 			if ((chan->rpdebtimer > 8700)) {
-				module_printk(KERN_NOTICE, " DEBOUNCED!\n\n");
+		//		module_printk(KERN_NOTICE, " DEBOUNCED!\n\n");
 				return;
 			} else {
 				chan->pulsecount++;
-				module_printk(KERN_NOTICE, "Pulse: %d, SELECTION: %d,  i-%d\n",
-						chan->pulsecount-1, chan->selidx, chan->rpdebtimer);
+		//		module_printk(KERN_NOTICE, "Pulse: %d, SELECTION: %d,  i-%d\n",
+		//				chan->pulsecount-1, chan->selidx, chan->rpdebtimer);
 
 				if (chan->pulsecount == chan->selections[chan->selidx]+1) {
-					module_printk(KERN_NOTICE, "       STOP\n\n\n");
+		//			module_printk(KERN_NOTICE, "       STOP\n\n\n");
 					// send onhook/offhook at the end of a selection
 					dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_FLASH, chan->winktime);
 					/* reset rpdebtimer so we can ignore early transients */
@@ -8824,11 +8871,11 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 		case DAHDI_RXSIG_ONHOOK:
 			break;
 		case DAHDI_RXSIG_OFFHOOK:
-			module_printk(KERN_NOTICE, "REVERSAL\n");
+		//	module_printk(KERN_NOTICE, "REVERSAL\n");
 			if (chan->selidx >= FB) {
-				module_printk(KERN_NOTICE, "SELECTIONS COMPLETE!\n");
+		//		module_printk(KERN_NOTICE, "SELECTIONS COMPLETE!\n");
 			} else {
-				module_printk(KERN_NOTICE, "OVERFLOW!\n");
+		//		module_printk(KERN_NOTICE, "OVERFLOW!\n");
 			}
 			chan->pulsecount = 0;
 			chan->selidx = 0;
@@ -8836,12 +8883,12 @@ void sender(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 			/* If we're in a rundown state then we need to send one more trunk closure
 			   then let rbs_sethook take care of the rest for us */
 			if (chan->txstate == DAHDI_TXSTATE_RUNDOWN) {
-				module_printk(KERN_NOTICE, "1. Sender completed rundown\n");
+		//		module_printk(KERN_NOTICE, "1. Sender completed rundown\n");
 				dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_AFTERBONK, 500);
-				chan->conversiondone = 0;
+				chan->seqswitch = 0;
 				break;
 			} else {
-				chan->conversiondone = 0;
+				chan->seqswitch = 0;
 				__qevent(chan, DAHDI_EVENT_DIALCOMPLETE);
 			}
 			break;
@@ -8870,45 +8917,42 @@ void commutator(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 
 	switch(rxsig) {
 		case DAHDI_RXSIG_OFFHOOK:
-			module_printk(KERN_NOTICE, "GOT OFFHOOK, selidx: %i, pulses: %d\n", chan->selidx, *pulsecount);
+	//		module_printk(KERN_NOTICE, "GOT OFFHOOK, selidx: %i\n", chan->selidx);
+
+			if ((chan->selidx == OB) || (chan->selidx == IB)) {
+				__qevent(chan, DAHDI_EVENT_RINGOFFHOOK);
+			}
 
 			if (chan->selidx >= IA) {
 				module_printk(KERN_NOTICE, "Finished FU selections. Sending reversal!");
-				dahdi_rbs_sethook(chan, DAHDI_TXSIG_OFFHOOK, DAHDI_TXSTATE_RPAFTER, 150);
+				module_printk(KERN_NOTICE, "Selections: %d,%d,%d,%d,%d",
+				selections[2], selections[3], selections[4], selections[5], selections[6]);
+				/* CD-25013-01 11.813, this pulse does not increment count */
+				dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE, DAHDI_TXSTATE_RPAFTER, 100);
 				break;
 			}
 
-			dahdi_rbs_sethook(chan, DAHDI_TXSIG_PULSE, DAHDI_TXSTATE_RPBREAK, chan->pulsebreaktime);
+			/* Start pulsing after a brief delay in TXSTATE_START 
+			   (This is to allow the relays enough time to settle in their new states)*/
+			dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_AFTERSTART, 80);
 			chan->rpdebtimer = 1000 * DAHDI_CHUNKSIZE;
 			break;
+
 		case DAHDI_RXSIG_ONHOOK:
-#if 0
-			if (chan->rpdebtimer > 7000) {
-				module_printk(KERN_NOTICE, "DEBOUNCE!");
-				chan->rpdebtimer = 1000 * DAHDI_CHUNKSIZE;
-				break;
-			}
-#endif
-			module_printk(KERN_NOTICE, "GOT ONHOOK, selidx: %i, pulses %d\n", chan->selidx, *pulsecount);
+	//		module_printk(KERN_NOTICE, "GOT ONHOOK, selidx: %i, pulses %d\n", chan->selidx, *pulsecount);
 
-			if (chan->selidx > FU) {
-				// this is here for testing to make the line hangup when i release
-				chan->rpdebtimer = 1000 * DAHDI_CHUNKSIZE;
-				dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_AFTERBONK, chan->rpdebtimer);
-				break;
-			}
-
-			/* telltale is handled in otimer_expire(), so we can just.. */
-			selections[chan->selidx] = *pulsecount;
-			__qevent(chan, DAHDI_EVENT_PULSEDIGIT | ('0' + *pulsecount));
-			chan->selidx++;
-
-			/* Clever trick. Set a timer for 10 sec, then go on hook, waiting
+			/* Clever trick. Set a timer for a while, then go on hook, waiting
 			   for next selection to start. If still ONHOOK after 10 sec, then go straight
 			   to AFTERBONK, which hangs up the channel. If we get an RXSIG_OFFHOOK, then
 			   TXSTATE_AFTERBONK should be cancelled, and signalling will continue. */
-			chan->rpdebtimer = 1000 * DAHDI_CHUNKSIZE;
-			dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_AFTERBONK, chan->rpdebtimer);
+			chan->rpdebtimer = 800 * DAHDI_CHUNKSIZE;
+			dahdi_rbs_sethook(chan, DAHDI_TXSIG_ONHOOK, DAHDI_TXSTATE_RPAFTER, chan->rpdebtimer);
+			
+			/* telltale is handled in otimer_expire(), so we can just.. */
+			selections[chan->selidx] = *pulsecount;
+
+			__qevent(chan, DAHDI_EVENT_PULSEDIGIT | ('0' + *pulsecount));
+			chan->selidx++;
 			*pulsecount = 0;
 			break;
 		default:
