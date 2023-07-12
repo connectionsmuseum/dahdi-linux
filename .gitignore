@@ -1,6 +1,9 @@
 # Files that are generated as part of the build process which we do not want git
 # to track.
 
+/.pc
+
+.cache.mk
 *.[oa]
 *.mod
 *.mod.[oc]
@@ -14,6 +17,7 @@ cscope.*
 *.symvers
 *.markers
 .*.o.d
+*.ur-safe
 
 README.html
 modules.order

@@ -69,18 +69,6 @@ config DAHDI_ECHOCAN_HPEC
 
 	  If unsure, say Y.
 
-config DAHDI_WCTDM
-	tristate "Digium Wildcard TDM400P Support"
-	depends on DAHDI && PCI
-	default DAHDI
-	---help---
-	  This driver provides support for the Digium Wildcard TDM400P.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called wctdm.
-
-	  If unsure, say Y.
-
 config DAHDI_WCT4XXP
 	tristate "Digium Wildcard dual- and quad-T1/E1/J1 Support"
 	depends on DAHDI && PCI
@@ -155,23 +143,6 @@ config DAHDI_WCTDM24XXP
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called wctdm24xxp.
-
-	  If unsure, say Y.
-
-config DAHDI_WCTE12XP
-	tristate "Digium Wildcard VoiceBus digital card Support"
-	depends on DAHDI && DAHDI_VOICEBUS
-	default DAHDI
-	---help---
-	  This driver provides support for the following Digium
-	  Wildcard products:
-
-  	  * TE120P (PCI/PCI-X)
-	  * TE121 (PCI/PCI-X)
-  	  * TE122 (PCI-E)
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called wcte12xp.
 
 	  If unsure, say Y.
 
@@ -251,44 +222,5 @@ config DAHDI_DYNAMIC_LOC
 
 	  If unsure, say Y.
 
-config DAHDI_TOR2
-	tristate "Tormenta2 quad-port T1/E1 Support"
-	depends on DAHDI && PCI
-	default DAHDI
-	---help---
-	  To compile this driver as a module, choose M here: the
-	  module will be called tor2.
-
-	  If unsure, say Y.
-
-config DAHDI_WCFXO
-	tristate "Digium Wildcard X100P Support"
-	depends on DAHDI && PCI
-	default DAHDI
-	---help---
-	  To compile this driver as a module, choose M here: the
-	  module will be called wcfxo.
-
-	  If unsure, say Y.
-
-config DAHDI_WCT1XXP
-	tristate "Digium Wildcard T100P Support"
-	depends on DAHDI && PCI
-	default DAHDI
-	---help---
-	  To compile this driver as a module, choose M here: the
-	  module will be called wct1xxp.
-
-	  If unsure, say Y.
-
-config DAHDI_WCTE11XP
-	tristate "Digium Wildcard TE110P Support"
-	depends on DAHDI && PCI
-	default DAHDI
-	---help---
-	  To compile this driver as a module, choose M here: the
-	  module will be called wcte11xp.
-
-	  If unsure, say Y.
 
 source "drivers/dahdi/xpp/Kconfig"
