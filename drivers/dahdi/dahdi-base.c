@@ -8751,7 +8751,7 @@ static void __dahdi_hooksig_pvt(struct dahdi_chan *chan, enum dahdi_rxsig rxsig)
 		    default:
 			break;
 		}
-
+		break;
 	   case DAHDI_SIG_RPO:
 			// If we're in a dialing state, pass the call to the sender()
 			// Or if we are in seqswitch 2, the sub hungup while dialing,
